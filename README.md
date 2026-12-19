@@ -107,7 +107,7 @@ venv\Scripts\activate     # Windows
 2. Install dependencies:
 
 ```bash
- pip install -r backend/requirements.txt
+ pip install -r backend/requirements.txt.
 ```
 
 ### Docker Setup
