@@ -1,0 +1,43 @@
+name: TestNexus code scan
+on:
+  pull_request:
+  push:
+    branches: [uat]
+jobs:
+  testnexus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: TestNexus code scan
+        env:
+          TESTNEXUS_URL: http://localhost:5000
+          TESTNEXUS_KEY: ${{ secrets.TESTNEXUS_KEY }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -u
+          REPO="$GITHUB_REPOSITORY"; BR="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+          rm -f start.json result.json
+          BODY=$(jq -n --arg repo "$REPO" --arg pr "$PR" --arg sha "$SHA" --arg br "$BR" '{repository:$repo,pullRequest:$pr,commit:$sha,branch:$br}')
+          # Start the scan (waits while another scan of this repository is running)
+          for i in $(seq 1 40); do
+            CODE=$(curl -sS -o start.json -w '%{http_code}' -X POST "$TESTNEXUS_URL/api/ci/scans" -H "Authorization: Bearer ${TESTNEXUS_KEY:-}" -H 'Content-Type: application/json' -d "$BODY" || echo 000)
+            [ "$CODE" = "202" ] && break
+            if [ "$CODE" = "409" ] && jq -e .busy start.json >/dev/null 2>&1; then echo "Another scan is running, waiting..."; sleep 30; continue; fi
+            echo "::error::$(jq -r '.reply // "TestNexus could not be reached"' start.json 2>/dev/null || echo "TestNexus could not be reached")"; exit 1
+          done
+          [ "$CODE" = "202" ] || { echo "::error::TestNexus stayed busy, try again later"; exit 1; }
+          STATUS_URL=$(jq -r .statusUrl start.json)
+          REPORT=$(jq -r .reportUrl start.json)
+          echo "TestNexus scan: $REPORT"
+          # Wait for the result
+          for i in $(seq 1 140); do
+            curl -sS "$STATUS_URL" -H "Authorization: Bearer ${TESTNEXUS_KEY:-}" -o result.json || true
+            [ "$(jq -r .done result.json 2>/dev/null)" = "true" ] && break
+            sleep 15
+          done
+          jq -r '.problems[]? | "\(.severity)  \(.title)  \(.file // "")\(if .line then ":\(.line)" else "" end)"' result.json 2>/dev/null
+          MSG=$(jq -r '.message // "The scan did not finish in time"' result.json 2>/dev/null || echo "The scan did not finish in time")
+          echo "### TestNexus: $MSG" >> "$GITHUB_STEP_SUMMARY"; echo "[Open the scan in TestNexus]($REPORT)" >> "$GITHUB_STEP_SUMMARY"
+          RESULT=$(jq -r '.result // "ERROR"' result.json 2>/dev/null || echo ERROR)
+          case "$RESULT" in PASSED) echo "$MSG";; WARNING) echo "::warning::$MSG See $REPORT";; *) echo "::error::$MSG See $REPORT"; exit 1;; esac
