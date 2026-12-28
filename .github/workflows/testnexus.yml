@@ -1,0 +1,45 @@
+# Runs on your own computer (GitHub self-hosted runner). Use only with a private repository.
+name: TestNexus code scan
+on:
+  pull_request:
+  push:
+    branches: [uat]
+jobs:
+  testnexus:
+    runs-on: [self-hosted, Windows]
+    timeout-minutes: 40
+    steps:
+      - name: TestNexus code scan
+        shell: powershell
+        env:
+          TESTNEXUS_URL: http://localhost:5000
+          TESTNEXUS_KEY: ${{ secrets.TESTNEXUS_KEY }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $url = "$env:TESTNEXUS_URL".TrimEnd('/')
+          $h = @{ Authorization = "Bearer $env:TESTNEXUS_KEY" }
+          $br = if ($env:GITHUB_HEAD_REF) { $env:GITHUB_HEAD_REF } else { $env:GITHUB_REF_NAME }
+          $body = @{ repository = $env:GITHUB_REPOSITORY; pullRequest = "$env:PR"; commit = "$env:SHA"; branch = $br } | ConvertTo-Json
+          function Get-TnError($e) { $m = 'TestNexus could not be reached'; if ($e.ErrorDetails -and $e.ErrorDetails.Message) { try { $j = $e.ErrorDetails.Message | ConvertFrom-Json; if ($j.busy) { return 'busy' }; if ($j.reply) { $m = $j.reply } } catch {} }; return $m }
+          # Start the scan (waits while another scan of this repository is running)
+          $start = $null
+          for ($i = 0; $i -lt 40 -and -not $start; $i++) {
+            try { $start = Invoke-RestMethod -Method Post -Uri "$url/api/ci/scans" -Headers $h -ContentType 'application/json' -Body $body -UseBasicParsing }
+            catch { $m = Get-TnError $_; if ($m -eq 'busy') { Write-Host 'Another scan is running, waiting...'; Start-Sleep -Seconds 30 } else { Write-Host "::error::$m"; exit 1 } }
+          }
+          if (-not $start) { Write-Host '::error::TestNexus stayed busy, try again later'; exit 1 }
+          $report = $start.reportUrl
+          Write-Host "TestNexus scan: $report"
+          # Wait for the result
+          $res = $null
+          for ($i = 0; $i -lt 140; $i++) {
+            try { $res = Invoke-RestMethod -Uri $start.statusUrl -Headers $h -UseBasicParsing } catch { $res = $null }
+            if ($res -and $res.done) { break }
+            Start-Sleep -Seconds 15
+          }
+          foreach ($p in @($res.problems)) { if ($p) { $where = if ($p.line) { "$($p.file):$($p.line)" } else { "$($p.file)" }; Write-Host "$($p.severity)  $($p.title)  $where" } }
+          $msg = if ($res -and $res.message) { $res.message } else { 'The scan did not finish in time' }
+          if ($env:GITHUB_STEP_SUMMARY) { [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, "### TestNexus: $msg" + [Environment]::NewLine + "[Open the scan in TestNexus]($report)" + [Environment]::NewLine, (New-Object Text.UTF8Encoding $false)) }
+          $result = if ($res -and $res.result) { $res.result } else { 'ERROR' }
+          switch ($result) { 'PASSED' { Write-Host $msg; exit 0 } 'WARNING' { Write-Host "::warning::$msg See $report"; exit 0 } default { Write-Host "::error::$msg See $report"; exit 1 } }
